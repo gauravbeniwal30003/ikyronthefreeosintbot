@@ -17,6 +17,7 @@ from telegram import (
     Update,
 )
 from telegram.constants import ChatMemberStatus, ParseMode
+from telegram.error import BadRequest, Forbidden
 from telegram.ext import (
     Application,
     CommandHandler,
@@ -41,6 +42,11 @@ API_URL = "https://ikyron.site/KYRONAPI/index.php"
 
 CHANNEL_USERNAME = os.getenv("CHANNEL_USERNAME", "@Kyronosint")
 CHANNEL_URL = f"https://t.me/{CHANNEL_USERNAME.lstrip('@')}"
+
+# Optional: private channel ke liye numeric chat id (e.g. -1001234567890).
+# Agar set hai to getChatMember me yehi use hoga, warna CHANNEL_USERNAME.
+CHANNEL_ID_RAW = os.getenv("CHANNEL_ID", "").strip()
+CHANNEL_ID = int(CHANNEL_ID_RAW) if CHANNEL_ID_RAW else None
 
 PUBLIC_URL = (
     os.getenv("RENDER_EXTERNAL_URL")
@@ -79,7 +85,6 @@ FORCE_JOIN_TEXT = (
 def add_to_group_url() -> str:
     if BOT_USERNAME:
         return f"https://t.me/{BOT_USERNAME}?startgroup=true"
-    # Fallback, normally BOT_USERNAME startup par set ho jata hai
     return CHANNEL_URL
 
 
@@ -145,19 +150,89 @@ async def send_expiring(
 
 
 # ---------------- FORCE JOIN ----------------
+def _channel_target():
+    """Private channel ke liye numeric id, warna username."""
+    return CHANNEL_ID if CHANNEL_ID is not None else CHANNEL_USERNAME
+
+
 async def is_member(bot, user_id: int) -> bool:
+    target = _channel_target()
     try:
-        member = await bot.get_chat_member(CHANNEL_USERNAME, user_id)
-        return member.status in (
-            ChatMemberStatus.MEMBER,
+        member = await bot.get_chat_member(target, user_id)
+    except Forbidden as exc:
+        logger.error(
+            "FORCE-JOIN PERMISSION ERROR: bot ko channel members dekhne ki "
+            "permission nahi hai. Channel admin me bot ko 'Manage Chat' ON karo. "
+            "target=%s user_id=%s error=%s",
+            target, user_id, exc,
+        )
+        return False
+    except BadRequest as exc:
+        logger.error(
+            "FORCE-JOIN BADREQUEST: channel target galat ho sakta hai ya channel "
+            "private hai (private ke liye CHANNEL_ID env set karo). "
+            "target=%s user_id=%s error=%s",
+            target, user_id, exc,
+        )
+        return False
+    except Exception as exc:
+        logger.exception(
+            "FORCE-JOIN UNKNOWN ERROR target=%s user_id=%s error=%s",
+            target, user_id, exc,
+        )
+        return False
+
+    status = member.status
+
+    if status in (
+        ChatMemberStatus.MEMBER,
+        ChatMemberStatus.ADMINISTRATOR,
+        ChatMemberStatus.OWNER,
+    ):
+        return True
+
+    # RESTRICTED: sirf tab member maano jab is_member flag True ho
+    if status == ChatMemberStatus.RESTRICTED:
+        return bool(getattr(member, "is_member", False))
+
+    # LEFT / KICKED
+    return False
+
+
+async def verify_bot_admin_rights(bot) -> None:
+    """
+    Startup par check karo ki bot channel me admin hai aur uske paas
+    'can_manage_chat' permission hai. Render logs me saaf dikhega.
+    """
+    target = _channel_target()
+    try:
+        me = await bot.get_me()
+        member = await bot.get_chat_member(target, me.id)
+        status = member.status
+        can_manage = bool(getattr(member, "can_manage_chat", False))
+        logger.info(
+            "Force-join check: target=%s bot_status=%s can_manage_chat=%s",
+            target, status, can_manage,
+        )
+        if status not in (
             ChatMemberStatus.ADMINISTRATOR,
             ChatMemberStatus.OWNER,
-            ChatMemberStatus.RESTRICTED,
-        )
+        ):
+            logger.warning(
+                "Bot channel me admin NAHI hai. Force-join kaam nahi karega. "
+                "Bot ko %s channel me admin banao aur 'Manage Chat' ON karo.",
+                CHANNEL_USERNAME,
+            )
+        elif not can_manage:
+            logger.warning(
+                "Bot admin hai lekin 'Manage Chat' permission OFF hai. "
+                "Channel admin settings me 'Manage Chat' ON karo, warna "
+                "getChatMember fail karega aur sab users 'not joined' dikhenge."
+            )
     except Exception as exc:
-        # Fail-closed: user ko pehle join karna hoga
-        logger.warning("Membership check failed for user %s: %s", user_id, exc)
-        return False
+        logger.exception(
+            "Bot admin rights verify failed (target=%s): %s", target, exc
+        )
 
 
 # ---------------- API ----------------
@@ -234,13 +309,10 @@ async def number_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     json_text = json.dumps(payload, ensure_ascii=False, indent=2)
     safe_json = html.escape(json_text)
 
-    header = (
-        f"<b>📞 Number:</b> <code>{html.escape(number)}</code>\n"
-    )
+    header = f"<b>📞 Number:</b> <code>{html.escape(number)}</code>\n"
     code_block = f"<pre>{safe_json}</pre>"
     text = header + code_block + FOOTER
 
-    # Telegram limit ~4096 chars. Bada JSON ho to .json file bhejo.
     if len(text) <= 3900:
         await send_expiring(
             message,
@@ -271,7 +343,6 @@ async def wrong_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not message:
         return
 
-    # Sirf galat /command par reply, baaki non-command messages ignore
     await send_expiring(
         message,
         WRONG_FORMAT_TEXT,
@@ -284,7 +355,6 @@ async def wrong_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # ---------------- PTB APPLICATION ----------------
 application = Application.builder().token(TELEGRAM_BOT_TOKEN).build()
 
-# /number pehle, phir baaki sab commands
 application.add_handler(CommandHandler("number", number_command))
 application.add_handler(MessageHandler(filters.COMMAND, wrong_command))
 
@@ -302,14 +372,12 @@ async def lifespan(app: FastAPI):
         BOT_USERNAME = me.username or BOT_USERNAME
         logger.info("Bot started as @%s", BOT_USERNAME)
 
+        # Force-join admin rights diagnostic
+        await verify_bot_admin_rights(application.bot)
+
         try:
             await application.bot.set_my_commands(
-                [
-                    BotCommand(
-                        "number",
-                        "OSINT lookup: /number 9996660001",
-                    )
-                ]
+                [BotCommand("number", "OSINT lookup: /number 9996660001")]
             )
         except Exception as exc:
             logger.warning("set_my_commands failed: %s", exc)
@@ -351,7 +419,11 @@ app = FastAPI(lifespan=lifespan)
 @app.get("/")
 @app.get("/healthz")
 async def health():
-    return {"status": "ok", "bot": BOT_USERNAME}
+    return {
+        "status": "ok",
+        "bot": BOT_USERNAME,
+        "channel_target": str(_channel_target()),
+    }
 
 
 @app.post(WEBHOOK_PATH)
@@ -369,5 +441,4 @@ async def telegram_webhook(request: Request):
     except Exception:
         logger.exception("Webhook processing failed")
 
-    # Telegram ko 200 return karo, warna retry storm ho sakta hai
     return {"ok": True}
