@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import re
+import sqlite3
 from contextlib import asynccontextmanager
 from io import BytesIO
 
@@ -52,11 +53,79 @@ API_URL = 'https://ikyron.site/KYRONAPI/index.php'
 CHANNEL_USERNAME = os.getenv('CHANNEL_USERNAME', '@Kyronosint')
 CHANNEL_URL = 'https://t.me/' + CHANNEL_USERNAME.lstrip('@')
 
-# Fixed channel id (override via env if needed)
 _channel_id_raw = os.getenv('CHANNEL_ID', '-1005787122857').strip()
 CHANNEL_ID = int(_channel_id_raw) if _channel_id_raw else None
 
 BOT_USERNAME = ''
+
+# ---------------- LOCAL DB (SQLite) ----------------
+# Render free tier: /tmp is ephemeral; use persistent disk path if you have one.
+DATABASE_PATH = os.getenv('DATABASE_PATH', '/tmp/kyron_verified.db')
+
+_verified_cache: set = set()          # in-memory fast path
+_db_lock = asyncio.Lock()
+
+
+def _init_db() -> None:
+    """Create table if not exists. Called once on startup."""
+    try:
+        os.makedirs(os.path.dirname(DATABASE_PATH) or '.', exist_ok=True)
+        conn = sqlite3.connect(DATABASE_PATH, timeout=10)
+        try:
+            conn.execute(
+                'CREATE TABLE IF NOT EXISTS verified_users ('
+                ' user_id INTEGER PRIMARY KEY,'
+                ' verified_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP'
+                ')'
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        logger.info('DB ready: %s', DATABASE_PATH)
+    except Exception as exc:
+        logger.exception('DB init failed (%s): %s', DATABASE_PATH, exc)
+
+
+def _load_verified_ids() -> set:
+    try:
+        conn = sqlite3.connect(DATABASE_PATH, timeout=10)
+        try:
+            return {row[0] for row in conn.execute('SELECT user_id FROM verified_users')}
+        finally:
+            conn.close()
+    except Exception as exc:
+        logger.warning('DB load failed: %s', exc)
+        return set()
+
+
+def _persist_verified_id(user_id: int) -> None:
+    try:
+        conn = sqlite3.connect(DATABASE_PATH, timeout=10)
+        try:
+            conn.execute(
+                'INSERT OR IGNORE INTO verified_users (user_id) VALUES (?)',
+                (user_id,),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+    except Exception as exc:
+        logger.warning('DB persist failed for user %s: %s', user_id, exc)
+
+
+async def mark_verified(user_id: int) -> None:
+    """Add to cache + DB (idempotent)."""
+    async with _db_lock:
+        if user_id in _verified_cache:
+            return
+        _verified_cache.add(user_id)
+        # DB write is blocking but tiny; wrap in to_thread
+        await asyncio.to_thread(_persist_verified_id, user_id)
+
+
+def is_verified_cached(user_id: int) -> bool:
+    return user_id in _verified_cache
+
 
 # ---------------- TEXTS ----------------
 ADVANCED_LINE = '🔎 Advanced / other lookups: ikyron.site'
@@ -126,27 +195,17 @@ def schedule_delete(bot, chat_id, message_id, delay=60):
 
 
 async def send_expiring(
-    message,
-    text,
-    *,
-    bot,
-    reply_markup=None,
-    document=None,
-    filename=None,
-    delete_after=60,
+    message, text, *, bot, reply_markup=None,
+    document=None, filename=None, delete_after=60,
 ):
     if document is not None:
         sent = await message.reply_document(
             document=InputFile(BytesIO(document), filename=filename),
-            caption=text,
-            parse_mode=ParseMode.HTML,
-            reply_markup=reply_markup,
+            caption=text, parse_mode=ParseMode.HTML, reply_markup=reply_markup,
         )
     else:
         sent = await message.reply_text(
-            text,
-            parse_mode=ParseMode.HTML,
-            reply_markup=reply_markup,
+            text, parse_mode=ParseMode.HTML, reply_markup=reply_markup,
         )
     schedule_delete(bot, sent.chat_id, sent.message_id, delete_after)
     return sent
@@ -158,12 +217,21 @@ def _channel_target():
 
 
 async def is_member(bot, user_id: int) -> bool:
+    """
+    Returns True if user was previously verified (cache/DB) OR is a member now.
+    On a successful live check, marks user as verified so future calls skip API.
+    """
+    # 1) Cache / DB fast path
+    if is_verified_cached(user_id):
+        return True
+
+    # 2) Live check
     target = _channel_target()
     try:
         member = await bot.get_chat_member(target, user_id)
     except Forbidden as exc:
         logger.error(
-            'FORCE-JOIN PERMISSION ERROR: Manage Chat permission missing. target=%s err=%s',
+            'FORCE-JOIN PERMISSION ERROR: Manage Chat missing. target=%s err=%s',
             target, exc,
         )
         return False
@@ -178,14 +246,23 @@ async def is_member(bot, user_id: int) -> bool:
         return False
 
     status = member.status
+    is_member_now = False
     if status in (
         ChatMemberStatus.MEMBER,
         ChatMemberStatus.ADMINISTRATOR,
         ChatMemberStatus.OWNER,
     ):
+        is_member_now = True
+    elif status == ChatMemberStatus.RESTRICTED:
+        is_member_now = bool(getattr(member, 'is_member', False))
+
+    if is_member_now:
+        await mark_verified(user_id)
+        logger.info(
+            'User %s verified via live check (status=%s)', user_id, status
+        )
         return True
-    if status == ChatMemberStatus.RESTRICTED:
-        return bool(getattr(member, 'is_member', False))
+
     return False
 
 
@@ -206,7 +283,8 @@ async def verify_bot_admin_rights(bot):
             logger.warning('Bot channel me admin NAHI hai. Force-join kaam nahi karega.')
         elif not can_manage:
             logger.warning(
-                'Bot admin hai lekin Manage Chat permission OFF hai — getChatMember fail karega.'
+                'Bot admin hai lekin Manage Chat permission OFF hai — '
+                'getChatMember fail karega aur sab users "not joined" dikhenge.'
             )
     except Exception as exc:
         logger.exception('Bot admin rights verify failed: %s', exc)
@@ -234,12 +312,10 @@ async def number_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not message or not user:
         return
 
-    # 1) Force join
+    # 1) Force join (cache → API)
     if not await is_member(context.bot, user.id):
         await send_expiring(
-            message,
-            FORCE_JOIN_TEXT,
-            bot=context.bot,
+            message, FORCE_JOIN_TEXT, bot=context.bot,
             reply_markup=main_keyboard(include_join=True, include_verify=True),
             delete_after=60,
         )
@@ -249,11 +325,8 @@ async def number_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     args = context.args or []
     if len(args) != 1 or not re.fullmatch(r'\d{10,15}', args[0]):
         await send_expiring(
-            message,
-            WRONG_FORMAT_TEXT,
-            bot=context.bot,
-            reply_markup=main_keyboard(),
-            delete_after=60,
+            message, WRONG_FORMAT_TEXT, bot=context.bot,
+            reply_markup=main_keyboard(), delete_after=60,
         )
         return
 
@@ -267,11 +340,8 @@ async def number_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await send_expiring(
             message,
             '❌ API se result nahi mila. Thodi der baad try karo.\n'
-            f'Number: <code>{html.escape(number)}</code>'
-            + FOOTER,
-            bot=context.bot,
-            reply_markup=main_keyboard(),
-            delete_after=60,
+            f'Number: <code>{html.escape(number)}</code>' + FOOTER,
+            bot=context.bot, reply_markup=main_keyboard(), delete_after=60,
         )
         return
 
@@ -282,18 +352,13 @@ async def number_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if len(text) <= 3900:
         await send_expiring(
-            message,
-            text,
-            bot=context.bot,
-            reply_markup=main_keyboard(),
-            delete_after=60,
+            message, text, bot=context.bot,
+            reply_markup=main_keyboard(), delete_after=60,
         )
     else:
         caption = header + '📦 JSON result file attached.' + FOOTER
         await send_expiring(
-            message,
-            caption,
-            bot=context.bot,
+            message, caption, bot=context.bot,
             reply_markup=main_keyboard(),
             document=json_text.encode('utf-8'),
             filename=f'kyron_{number}.json',
@@ -302,7 +367,6 @@ async def number_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def verify_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Verify button dabane par membership recheck."""
     query = update.callback_query
     user = query.from_user
     if not query.message:
@@ -312,19 +376,18 @@ async def verify_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if await is_member(context.bot, user.id):
         try:
             await query.edit_message_text(
-                VERIFIED_TEXT,
-                parse_mode=ParseMode.HTML,
+                VERIFIED_TEXT, parse_mode=ParseMode.HTML,
                 reply_markup=main_keyboard(),
             )
         except BadRequest:
-            # message same tha, ignore
             pass
         await query.answer('✅ Verified!')
-        # Timer reset from now
-        schedule_delete(context.bot, query.message.chat_id, query.message.message_id, 60)
+        schedule_delete(context.bot, query.message.chat_id,
+                        query.message.message_id, 60)
     else:
         await query.answer(
-            f'❌ Abhi bhi {CHANNEL_USERNAME} join nahi kiya. Pehle join karo, phir Verify dabao.',
+            f'❌ Abhi bhi {CHANNEL_USERNAME} join nahi kiya. '
+            'Pehle join karo, phir Verify dabao.',
             show_alert=True,
         )
 
@@ -334,11 +397,8 @@ async def unknown_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not message:
         return
     await send_expiring(
-        message,
-        WRONG_FORMAT_TEXT,
-        bot=context.bot,
-        reply_markup=main_keyboard(),
-        delete_after=30,
+        message, WRONG_FORMAT_TEXT, bot=context.bot,
+        reply_markup=main_keyboard(), delete_after=30,
     )
 
 
@@ -360,6 +420,12 @@ application.add_error_handler(on_error)
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     global BOT_USERNAME
+
+    # Init DB + load verified users
+    _init_db()
+    _verified_cache.update(_load_verified_ids())
+    logger.info('Verified users loaded from DB: %d', len(_verified_cache))
+
     async with application:
         await application.start()
         try:
@@ -400,6 +466,8 @@ async def health():
         'status': 'ok' if application.running else 'starting',
         'bot': BOT_USERNAME,
         'channel_target': str(_channel_target()),
+        'verified_users_cached': len(_verified_cache),
+        'db_path': DATABASE_PATH,
     }
 
 
