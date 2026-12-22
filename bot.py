@@ -144,10 +144,11 @@ WRONG_FORMAT_TEXT = (
 
 FORCE_JOIN_TEXT = (
     f'⚠️ Pehle <a href="{CHANNEL_URL}">{CHANNEL_USERNAME}</a> join karo.\n'
-    'Join ke baad neeche <b>Verify</b> button dabao, ya <code>/verify</code> bhejo.\n'
-    'Phir bhejo: <code>/number 9996660001</code>'
+    '✅ Join karne ke baad dobara command bhejo.\n'
+    'Verification automatically ho jayegi.'
     + FOOTER
 )
+
 
 VERIFIED_TEXT = (
     '✅ Verified! Ab aap use kar sakte ho:\n'
@@ -249,20 +250,7 @@ async def is_member_live(bot, user_id: int) -> bool:
 
 
 async def is_member_verified(bot, user_id: int) -> bool:
-    """
-    Bulletproof combined check:
-    1. Cache / disk / grace → allow
-    2. Live API → if member now, cache + allow
-    """
-    if is_verified(user_id):
-        return True
-
-    if await is_member_live(bot, user_id):
-        mark_verified(user_id)
-        logger.info('User %s verified via live check', user_id)
-        return True
-
-    return False
+    return await is_member_live(bot, user_id)
 
 
 async def verify_bot_admin_rights(bot):
@@ -315,7 +303,7 @@ async def number_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         logger.info('Force-join triggered: user_id=%s', user.id)
         await send_expiring(
             message, FORCE_JOIN_TEXT, bot=context.bot,
-            reply_markup=main_keyboard(include_join=True, include_verify=True),
+            reply_markup=main_keyboard(include_join=True, include_verify=False),
             delete_after=60,
         )
         return
