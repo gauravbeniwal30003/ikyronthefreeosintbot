@@ -21,6 +21,7 @@ from telegram.constants import ChatMemberStatus, ParseMode
 from telegram.error import BadRequest, Forbidden
 from telegram.ext import (
     Application,
+    CallbackQueryHandler,
     CommandHandler,
     ContextTypes,
     MessageHandler,
@@ -45,16 +46,14 @@ if not re.fullmatch(r'[A-Za-z0-9_-]{1,256}', SECRET):
 if not PUBLIC_URL.startswith('https://'):
     raise RuntimeError('An HTTPS public URL is required')
 
-# Kyron API
 KYRON_API_KEY = os.getenv('KYRON_API_KEY', 'tracexwebsiteofficial')
 API_URL = 'https://ikyron.site/KYRONAPI/index.php'
 
-# Force-join channel
 CHANNEL_USERNAME = os.getenv('CHANNEL_USERNAME', '@Kyronosint')
 CHANNEL_URL = 'https://t.me/' + CHANNEL_USERNAME.lstrip('@')
 
-# Optional: private channel ke liye numeric id (-100...)
-_channel_id_raw = os.getenv('CHANNEL_ID', '').strip()
+# Fixed channel id (override via env if needed)
+_channel_id_raw = os.getenv('CHANNEL_ID', '-1005787122857').strip()
 CHANNEL_ID = int(_channel_id_raw) if _channel_id_raw else None
 
 BOT_USERNAME = ''
@@ -74,7 +73,13 @@ WRONG_FORMAT_TEXT = (
 
 FORCE_JOIN_TEXT = (
     f'⚠️ Pehle <a href="{CHANNEL_URL}">{CHANNEL_USERNAME}</a> join karo.\n'
-    'Join ke baad sahi format me bhejo:\n'
+    'Join ke baad neeche <b>Verify</b> button dabao.\n'
+    'Phir bhejo: <code>/number 9996660001</code>'
+    + FOOTER
+)
+
+VERIFIED_TEXT = (
+    '✅ Verified! Ab aap use kar sakte ho:\n'
     '<code>/number 9996660001</code>'
     + FOOTER
 )
@@ -91,10 +96,12 @@ def add_to_group_url() -> str:
     return CHANNEL_URL
 
 
-def main_keyboard(include_join: bool = False) -> InlineKeyboardMarkup:
+def main_keyboard(include_join: bool = False, include_verify: bool = False) -> InlineKeyboardMarkup:
     rows = []
     if include_join:
         rows.append([InlineKeyboardButton(f'✅ Join {CHANNEL_USERNAME}', url=CHANNEL_URL)])
+    if include_verify:
+        rows.append([InlineKeyboardButton('🔄 Verify', callback_data='verify_join')])
     rows.append([InlineKeyboardButton('🌐 Advanced Lookups', url='https://ikyron.site')])
     rows.append([InlineKeyboardButton('➕ Add to Group (Free)', url=add_to_group_url())])
     return InlineKeyboardMarkup(rows)
@@ -156,14 +163,13 @@ async def is_member(bot, user_id: int) -> bool:
         member = await bot.get_chat_member(target, user_id)
     except Forbidden as exc:
         logger.error(
-            'FORCE-JOIN PERMISSION ERROR: bot ko channel me Manage Chat permission nahi hai. '
-            'target=%s err=%s', target, exc,
+            'FORCE-JOIN PERMISSION ERROR: Manage Chat permission missing. target=%s err=%s',
+            target, exc,
         )
         return False
     except BadRequest as exc:
         logger.error(
-            'FORCE-JOIN BADREQUEST: target galat ho sakta hai ya channel private hai '
-            '(private ke liye CHANNEL_ID env set karo). target=%s err=%s',
+            'FORCE-JOIN BADREQUEST: target galat ya private channel. target=%s err=%s',
             target, exc,
         )
         return False
@@ -200,8 +206,7 @@ async def verify_bot_admin_rights(bot):
             logger.warning('Bot channel me admin NAHI hai. Force-join kaam nahi karega.')
         elif not can_manage:
             logger.warning(
-                'Bot admin hai lekin Manage Chat permission OFF hai — '
-                'getChatMember fail karega aur sab users "not joined" dikhenge.'
+                'Bot admin hai lekin Manage Chat permission OFF hai — getChatMember fail karega.'
             )
     except Exception as exc:
         logger.exception('Bot admin rights verify failed: %s', exc)
@@ -235,7 +240,7 @@ async def number_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             message,
             FORCE_JOIN_TEXT,
             bot=context.bot,
-            reply_markup=main_keyboard(include_join=True),
+            reply_markup=main_keyboard(include_join=True, include_verify=True),
             delete_after=60,
         )
         return
@@ -296,8 +301,35 @@ async def number_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
 
 
+async def verify_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Verify button dabane par membership recheck."""
+    query = update.callback_query
+    user = query.from_user
+    if not query.message:
+        await query.answer()
+        return
+
+    if await is_member(context.bot, user.id):
+        try:
+            await query.edit_message_text(
+                VERIFIED_TEXT,
+                parse_mode=ParseMode.HTML,
+                reply_markup=main_keyboard(),
+            )
+        except BadRequest:
+            # message same tha, ignore
+            pass
+        await query.answer('✅ Verified!')
+        # Timer reset from now
+        schedule_delete(context.bot, query.message.chat_id, query.message.message_id, 60)
+    else:
+        await query.answer(
+            f'❌ Abhi bhi {CHANNEL_USERNAME} join nahi kiya. Pehle join karo, phir Verify dabao.',
+            show_alert=True,
+        )
+
+
 async def unknown_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Koi bhi dusra /command aaye to sahi format batao."""
     message = update.effective_message
     if not message:
         return
@@ -318,8 +350,8 @@ async def on_error(update, context):
     )
 
 
-# Sirf /number kaam karta hai; baaki sab commands -> format message
 application.add_handler(CommandHandler('number', number_handler))
+application.add_handler(CallbackQueryHandler(verify_callback, pattern='^verify_join$'))
 application.add_handler(MessageHandler(filters.COMMAND, unknown_command))
 application.add_error_handler(on_error)
 
@@ -343,7 +375,7 @@ async def lifespan(app: FastAPI):
             await application.bot.set_webhook(
                 url=PUBLIC_URL + PATH,
                 secret_token=SECRET,
-                allowed_updates=['message'],
+                allowed_updates=['message', 'callback_query'],
                 drop_pending_updates=False,
             )
             info = await application.bot.get_webhook_info()
@@ -355,7 +387,6 @@ async def lifespan(app: FastAPI):
             )
             yield
         finally:
-            # Shared webhook ko delete mat karo (rolling deploy friendly)
             await application.stop()
 
 
