@@ -5,7 +5,7 @@ import json
 import logging
 import os
 import re
-import sqlite3
+import time
 from contextlib import asynccontextmanager
 from io import BytesIO
 
@@ -37,97 +37,99 @@ for name in ('httpx', 'httpcore', 'telegram.request'):
     logging.getLogger(name).setLevel(logging.CRITICAL)
 logger = logging.getLogger('render-bot')
 
-# ---------------- CONFIG ----------------
+# ============================================================
+# HARDCODED CONFIG  (no env needed except TOKEN & SECRET & URL)
+# ============================================================
 TOKEN = os.environ['TELEGRAM_BOT_TOKEN'].strip()
 SECRET = os.environ['WEBHOOK_SECRET'].strip()
 PUBLIC_URL = (os.getenv('RENDER_EXTERNAL_URL') or os.getenv('PUBLIC_URL') or '').rstrip('/')
 PATH = '/telegram/webhook'
+
 if not re.fullmatch(r'[A-Za-z0-9_-]{1,256}', SECRET):
     raise RuntimeError('Invalid WEBHOOK_SECRET')
 if not PUBLIC_URL.startswith('https://'):
     raise RuntimeError('An HTTPS public URL is required')
 
-KYRON_API_KEY = os.getenv('KYRON_API_KEY', 'tracexwebsiteofficial')
+# HARDCODED constants — change only if channel or API moves
+CHANNEL_ID = -1005787122857
+CHANNEL_USERNAME = '@Kyronosint'
+CHANNEL_URL = 'https://t.me/Kyronosint'
+KYRON_API_KEY = 'tracexwebsiteofficial'
 API_URL = 'https://ikyron.site/KYRONAPI/index.php'
 
-CHANNEL_USERNAME = os.getenv('CHANNEL_USERNAME', '@Kyronosint')
-CHANNEL_URL = 'https://t.me/' + CHANNEL_USERNAME.lstrip('@')
-
-_channel_id_raw = os.getenv('CHANNEL_ID', '-1005787122857').strip()
-CHANNEL_ID = int(_channel_id_raw) if _channel_id_raw else None
+# Persistence — hardcoded file path
+VERIFIED_FILE = '/tmp/kyron_verified.json'
+GRACE_SECONDS = 300   # 5 min grace period after verify
 
 BOT_USERNAME = ''
 
-# ---------------- LOCAL DB (SQLite) ----------------
-# Render free tier: /tmp is ephemeral; use persistent disk path if you have one.
-DATABASE_PATH = os.getenv('DATABASE_PATH', '/tmp/kyron_verified.db')
+# ============================================================
+# SIMPLE JSON PERSISTENCE  (no locks, no sqlite, no async issues)
+# ============================================================
+VERIFIED_USERS: set = set()
+VERIFIED_AT: dict = {}   # user_id -> timestamp (grace period)
 
-_verified_cache: set = set()          # in-memory fast path
-_db_lock = asyncio.Lock()
 
-
-def _init_db() -> None:
-    """Create table if not exists. Called once on startup."""
+def _load_verified_from_disk() -> set:
+    """Read verified list from JSON file. Safe on missing/corrupt file."""
     try:
-        os.makedirs(os.path.dirname(DATABASE_PATH) or '.', exist_ok=True)
-        conn = sqlite3.connect(DATABASE_PATH, timeout=10)
-        try:
-            conn.execute(
-                'CREATE TABLE IF NOT EXISTS verified_users ('
-                ' user_id INTEGER PRIMARY KEY,'
-                ' verified_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP'
-                ')'
-            )
-            conn.commit()
-        finally:
-            conn.close()
-        logger.info('DB ready: %s', DATABASE_PATH)
-    except Exception as exc:
-        logger.exception('DB init failed (%s): %s', DATABASE_PATH, exc)
-
-
-def _load_verified_ids() -> set:
-    try:
-        conn = sqlite3.connect(DATABASE_PATH, timeout=10)
-        try:
-            return {row[0] for row in conn.execute('SELECT user_id FROM verified_users')}
-        finally:
-            conn.close()
+        if not os.path.exists(VERIFIED_FILE):
+            return set()
+        with open(VERIFIED_FILE, 'r') as f:
+            data = json.load(f)
+        users = data.get('users', [])
+        return set(int(u) for u in users)
     except Exception as exc:
         logger.warning('DB load failed: %s', exc)
         return set()
 
 
-def _persist_verified_id(user_id: int) -> None:
+def _save_verified_to_disk() -> None:
     try:
-        conn = sqlite3.connect(DATABASE_PATH, timeout=10)
-        try:
-            conn.execute(
-                'INSERT OR IGNORE INTO verified_users (user_id) VALUES (?)',
-                (user_id,),
-            )
-            conn.commit()
-        finally:
-            conn.close()
+        os.makedirs(os.path.dirname(VERIFIED_FILE) or '/tmp', exist_ok=True)
+        tmp = VERIFIED_FILE + '.tmp'
+        with open(tmp, 'w') as f:
+            json.dump({'users': sorted(VERIFIED_USERS)}, f)
+        os.replace(tmp, VERIFIED_FILE)
     except Exception as exc:
-        logger.warning('DB persist failed for user %s: %s', user_id, exc)
+        logger.warning('DB save failed: %s', exc)
 
 
-async def mark_verified(user_id: int) -> None:
-    """Add to cache + DB (idempotent)."""
-    async with _db_lock:
-        if user_id in _verified_cache:
-            return
-        _verified_cache.add(user_id)
-        # DB write is blocking but tiny; wrap in to_thread
-        await asyncio.to_thread(_persist_verified_id, user_id)
+def is_verified(user_id: int) -> bool:
+    """
+    Bulletproof check:
+    1. in-memory set
+    2. fresh read from disk (in case process restarted or cache stale)
+    3. grace period
+    """
+    if user_id in VERIFIED_USERS:
+        return True
+    # Reload from disk — cheap, catches restart/cache miss
+    disk = _load_verified_from_disk()
+    if disk:
+        VERIFIED_USERS.update(disk)
+    if user_id in VERIFIED_USERS:
+        return True
+    # Grace period — if verified recently, allow even if disk lost
+    ts = VERIFIED_AT.get(user_id)
+    if ts and (time.time() - ts) < GRACE_SECONDS:
+        return True
+    return False
 
 
-def is_verified_cached(user_id: int) -> bool:
-    return user_id in _verified_cache
+def mark_verified(user_id: int) -> None:
+    """Add to memory + disk + grace timestamp. Idempotent."""
+    VERIFIED_AT[user_id] = time.time()
+    if user_id in VERIFIED_USERS:
+        return
+    VERIFIED_USERS.add(user_id)
+    _save_verified_to_disk()
+    logger.info('User %s marked verified (total=%d)', user_id, len(VERIFIED_USERS))
 
 
-# ---------------- TEXTS ----------------
+# ============================================================
+# TEXTS
+# ============================================================
 ADVANCED_LINE = '🔎 Advanced / other lookups: ikyron.site'
 AUTO_DELETE_LINE = '🗑 This message is deleted by auto delete feature after 1 min.'
 MUST_JOIN_LINE = f'🔐 Must join: {CHANNEL_USERNAME}'
@@ -142,7 +144,7 @@ WRONG_FORMAT_TEXT = (
 
 FORCE_JOIN_TEXT = (
     f'⚠️ Pehle <a href="{CHANNEL_URL}">{CHANNEL_USERNAME}</a> join karo.\n'
-    'Join ke baad neeche <b>Verify</b> button dabao.\n'
+    'Join ke baad neeche <b>Verify</b> button dabao, ya <code>/verify</code> bhejo.\n'
     'Phir bhejo: <code>/number 9996660001</code>'
     + FOOTER
 )
@@ -153,12 +155,16 @@ VERIFIED_TEXT = (
     + FOOTER
 )
 
-# ---------------- PTB APPLICATION ----------------
+# ============================================================
+# PTB APPLICATION
+# ============================================================
 queue = asyncio.Queue(maxsize=256)
 application = Application.builder().token(TOKEN).updater(None).update_queue(queue).build()
 
 
-# ---------------- KEYBOARDS ----------------
+# ============================================================
+# KEYBOARDS
+# ============================================================
 def add_to_group_url() -> str:
     if BOT_USERNAME:
         return f'https://t.me/{BOT_USERNAME}?startgroup=true'
@@ -176,7 +182,9 @@ def main_keyboard(include_join: bool = False, include_verify: bool = False) -> I
     return InlineKeyboardMarkup(rows)
 
 
-# ---------------- AUTO DELETE ----------------
+# ============================================================
+# AUTO DELETE
+# ============================================================
 _background_tasks: set = set()
 
 
@@ -211,86 +219,68 @@ async def send_expiring(
     return sent
 
 
-# ---------------- FORCE JOIN ----------------
-def _channel_target():
-    return CHANNEL_ID if CHANNEL_ID is not None else CHANNEL_USERNAME
-
-
-async def is_member(bot, user_id: int) -> bool:
-    """
-    Returns True if user was previously verified (cache/DB) OR is a member now.
-    On a successful live check, marks user as verified so future calls skip API.
-    """
-    # 1) Cache / DB fast path
-    if is_verified_cached(user_id):
-        return True
-
-    # 2) Live check
-    target = _channel_target()
+# ============================================================
+# FORCE JOIN  (hardcoded CHANNEL_ID + triple-check)
+# ============================================================
+async def is_member_live(bot, user_id: int) -> bool:
+    """Live API check against hardcoded CHANNEL_ID."""
     try:
-        member = await bot.get_chat_member(target, user_id)
+        member = await bot.get_chat_member(CHANNEL_ID, user_id)
     except Forbidden as exc:
-        logger.error(
-            'FORCE-JOIN PERMISSION ERROR: Manage Chat missing. target=%s err=%s',
-            target, exc,
-        )
+        logger.error('FORCE-JOIN FORBIDDEN: %s', exc)
         return False
     except BadRequest as exc:
-        logger.error(
-            'FORCE-JOIN BADREQUEST: target galat ya private channel. target=%s err=%s',
-            target, exc,
-        )
+        logger.error('FORCE-JOIN BADREQUEST: %s', exc)
         return False
     except Exception as exc:
-        logger.exception('FORCE-JOIN UNKNOWN ERROR target=%s err=%s', target, exc)
+        logger.exception('FORCE-JOIN UNKNOWN: %s', exc)
         return False
 
     status = member.status
-    is_member_now = False
     if status in (
         ChatMemberStatus.MEMBER,
         ChatMemberStatus.ADMINISTRATOR,
         ChatMemberStatus.OWNER,
     ):
-        is_member_now = True
-    elif status == ChatMemberStatus.RESTRICTED:
-        is_member_now = bool(getattr(member, 'is_member', False))
+        return True
+    if status == ChatMemberStatus.RESTRICTED:
+        return bool(getattr(member, 'is_member', False))
+    return False
 
-    if is_member_now:
-        await mark_verified(user_id)
-        logger.info(
-            'User %s verified via live check (status=%s)', user_id, status
-        )
+
+async def is_member_verified(bot, user_id: int) -> bool:
+    """
+    Bulletproof combined check:
+    1. Cache / disk / grace → allow
+    2. Live API → if member now, cache + allow
+    """
+    if is_verified(user_id):
+        return True
+
+    if await is_member_live(bot, user_id):
+        mark_verified(user_id)
+        logger.info('User %s verified via live check', user_id)
         return True
 
     return False
 
 
 async def verify_bot_admin_rights(bot):
-    target = _channel_target()
     try:
         me = await bot.get_me()
-        member = await bot.get_chat_member(target, me.id)
+        member = await bot.get_chat_member(CHANNEL_ID, me.id)
         can_manage = bool(getattr(member, 'can_manage_chat', False))
         logger.info(
             'Force-join: target=%s bot_status=%s can_manage_chat=%s',
-            target, member.status, can_manage,
+            CHANNEL_ID, member.status, can_manage,
         )
-        if member.status not in (
-            ChatMemberStatus.ADMINISTRATOR,
-            ChatMemberStatus.OWNER,
-        ):
-            logger.warning('Bot channel me admin NAHI hai. Force-join kaam nahi karega.')
-        elif not can_manage:
-            logger.warning(
-                'Bot admin hai lekin Manage Chat permission OFF hai — '
-                'getChatMember fail karega aur sab users "not joined" dikhenge.'
-            )
     except Exception as exc:
         logger.exception('Bot admin rights verify failed: %s', exc)
 
 
-# ---------------- API ----------------
+# ============================================================
+# API
+# ============================================================
 async def fetch_number(number: str):
     headers = {
         'User-Agent': 'KyronOSINTBot/1.0 (+https://ikyron.site)',
@@ -305,15 +295,24 @@ async def fetch_number(number: str):
         return response.json()
 
 
-# ---------------- HANDLERS ----------------
+# ============================================================
+# HANDLERS
+# ============================================================
 async def number_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     message = update.effective_message
     user = update.effective_user
     if not message or not user:
         return
 
-    # 1) Force join (cache → API)
-    if not await is_member(context.bot, user.id):
+    logger.info(
+        'number_handler: user_id=%s chat_id=%s chat_type=%s args=%s in_cache=%s',
+        user.id, message.chat_id, message.chat.type,
+        context.args, user.id in VERIFIED_USERS,
+    )
+
+    # 1) Force join
+    if not await is_member_verified(context.bot, user.id):
+        logger.info('Force-join triggered: user_id=%s', user.id)
         await send_expiring(
             message, FORCE_JOIN_TEXT, bot=context.bot,
             reply_markup=main_keyboard(include_join=True, include_verify=True),
@@ -332,7 +331,7 @@ async def number_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     number = args[0]
 
-    # 3) API call
+    # 3) API
     try:
         payload = await fetch_number(number)
     except Exception as exc:
@@ -367,13 +366,19 @@ async def number_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def verify_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Verify button click."""
     query = update.callback_query
     user = query.from_user
     if not query.message:
         await query.answer()
         return
 
-    if await is_member(context.bot, user.id):
+    logger.info(
+        'verify_callback: user_id=%s in_cache=%s',
+        user.id, user.id in VERIFIED_USERS,
+    )
+
+    if await is_member_verified(context.bot, user.id):
         try:
             await query.edit_message_text(
                 VERIFIED_TEXT, parse_mode=ParseMode.HTML,
@@ -390,6 +395,53 @@ async def verify_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             'Pehle join karo, phir Verify dabao.',
             show_alert=True,
         )
+
+
+async def verify_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Manual /verify command backup."""
+    message = update.effective_message
+    user = update.effective_user
+    if not message or not user:
+        return
+
+    logger.info(
+        'verify_command: user_id=%s in_cache=%s',
+        user.id, user.id in VERIFIED_USERS,
+    )
+
+    if await is_member_verified(context.bot, user.id):
+        await send_expiring(
+            message, VERIFIED_TEXT, bot=context.bot,
+            reply_markup=main_keyboard(), delete_after=30,
+        )
+    else:
+        await send_expiring(
+            message, FORCE_JOIN_TEXT, bot=context.bot,
+            reply_markup=main_keyboard(include_join=True, include_verify=True),
+            delete_after=60,
+        )
+
+
+async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Debug: show current verify state (remove later if desired)."""
+    message = update.effective_message
+    user = update.effective_user
+    if not message or not user:
+        return
+    in_mem = user.id in VERIFIED_USERS
+    on_disk = user.id in _load_verified_from_disk()
+    live = await is_member_live(context.bot, user.id)
+    text = (
+        f'<b>Status for</b> <code>{user.id}</code>\n'
+        f'In memory: <b>{in_mem}</b>\n'
+        f'On disk: <b>{on_disk}</b>\n'
+        f'Live API: <b>{live}</b>\n'
+        f'Total verified: <b>{len(VERIFIED_USERS)}</b>'
+    )
+    await send_expiring(
+        message, text, bot=context.bot,
+        reply_markup=main_keyboard(), delete_after=30,
+    )
 
 
 async def unknown_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -411,20 +463,24 @@ async def on_error(update, context):
 
 
 application.add_handler(CommandHandler('number', number_handler))
+application.add_handler(CommandHandler('verify', verify_command))
+application.add_handler(CommandHandler('status', status_command))
 application.add_handler(CallbackQueryHandler(verify_callback, pattern='^verify_join$'))
 application.add_handler(MessageHandler(filters.COMMAND, unknown_command))
 application.add_error_handler(on_error)
 
 
-# ---------------- FASTAPI + WEBHOOK ----------------
+# ============================================================
+# FASTAPI + WEBHOOK
+# ============================================================
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     global BOT_USERNAME
 
-    # Init DB + load verified users
-    _init_db()
-    _verified_cache.update(_load_verified_ids())
-    logger.info('Verified users loaded from DB: %d', len(_verified_cache))
+    # Load verified users from disk
+    initial = _load_verified_from_disk()
+    VERIFIED_USERS.update(initial)
+    logger.info('Verified users loaded from disk: %d', len(VERIFIED_USERS))
 
     async with application:
         await application.start()
@@ -436,7 +492,10 @@ async def lifespan(app: FastAPI):
             await verify_bot_admin_rights(application.bot)
 
             await application.bot.set_my_commands(
-                [BotCommand('number', 'OSINT lookup: /number 9996660001')]
+                [
+                    BotCommand('number', 'OSINT lookup: /number 9996660001'),
+                    BotCommand('verify', 'Verify channel join'),
+                ]
             )
             await application.bot.set_webhook(
                 url=PUBLIC_URL + PATH,
@@ -465,9 +524,8 @@ async def health():
     return {
         'status': 'ok' if application.running else 'starting',
         'bot': BOT_USERNAME,
-        'channel_target': str(_channel_target()),
-        'verified_users_cached': len(_verified_cache),
-        'db_path': DATABASE_PATH,
+        'channel_id': CHANNEL_ID,
+        'verified_cached': len(VERIFIED_USERS),
     }
 
 
